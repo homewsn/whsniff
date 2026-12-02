@@ -35,6 +35,8 @@ EXEC_PREFIX = $(PREFIX)
 BINDIR = $(EXEC_PREFIX)/bin
 SYSCONFDIR = $(PREFIX)/etc
 LOCALSTATEDIR = $(PREFIX)/var
+# Personal Wireshark extcap directory (see "About > Folders" in Wireshark)
+EXTCAPDIR ?= $(HOME)/.local/lib/wireshark/extcap
 
 # main goal
 all: $(TARGET)
@@ -65,8 +67,17 @@ install: all
 	install -d -m 755 "$(BINDIR)"
 	install -m 755 $(TARGET) "$(BINDIR)/"
 
+# install as a Wireshark extcap interface
+install-extcap: all
+	install -d -m 755 "$(EXTCAPDIR)"
+	install -m 755 $(TARGET) "$(EXTCAPDIR)/"
+
 # uninstall
 uninstall:
 	rm -f $(BINDIR)/$(TARGET)
 
-.PHONY: all clean distclean install uninstall
+# uninstall the Wireshark extcap interface
+uninstall-extcap:
+	rm -f "$(EXTCAPDIR)/$(TARGET)"
+
+.PHONY: all clean distclean install install-extcap uninstall uninstall-extcap

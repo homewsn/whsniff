@@ -206,6 +206,49 @@ static int packet_handler(unsigned char *buf, int cnt, uint8_t keep_original_fcs
 }
 
 //--------------------------------------------
+static int process_usb_data(libusb_device_handle *handle, FILE *file,
+	uint8_t keep_original_fcs, unsigned char *usb_buf,
+	unsigned char *recv_buf, int *recv_cnt)
+{
+	int res;
+	int usb_cnt = 0;
+
+	// Receive and process a piece of data from USB
+	res = libusb_bulk_transfer(handle, 0x83, usb_buf, BUF_SIZE, &usb_cnt, 10000);
+
+	if (usb_cnt + *recv_cnt > 2 * BUF_SIZE)
+	{
+		// overflow error
+		fprintf(stderr, "ERROR: Buffer overflow.\n");
+		return -1;
+	}
+	if (res < 0)
+	{
+		if (res == LIBUSB_ERROR_TIMEOUT)
+			return 0;
+		// libusb error
+		fprintf(stderr, "ERROR: %s.\n", libusb_error_name(res));
+		return -1;
+	}
+
+	memcpy(&recv_buf[*recv_cnt], &usb_buf[0], usb_cnt);
+	*recv_cnt += usb_cnt;
+
+	for (;;)
+	{
+		res = packet_handler(&recv_buf[0], *recv_cnt, keep_original_fcs, file);
+		if (res < 0)
+			break;
+		*recv_cnt -= res;
+		if (*recv_cnt == 0)
+			break;
+		memmove(&recv_buf[0], &recv_buf[res], *recv_cnt);
+	}
+
+	return 0;
+}
+
+//--------------------------------------------
 void signal_handler(int sig)
 {
 	signal_exit = 1;
@@ -236,7 +279,7 @@ libusb_device_handle * init_usb_sniffer(uint8_t channel)
 	res = libusb_init(NULL);
 	if (res < 0)
 	{
-		printf("ERROR: Could not initialize libusb.\n");
+		fprintf(stderr, "ERROR: Could not initialize libusb.\n");
 		return NULL;
 	}
 #if LIBUSB_API_VERSION >= 0x01000106
@@ -301,7 +344,7 @@ libusb_device_handle * init_usb_sniffer(uint8_t channel)
 	libusb_free_device_list(list, count);
 	if(!found_device)
 	{
-		printf("ERROR: No working device found.\n");
+		fprintf(stderr, "ERROR: No working device found.\n");
 		return NULL;
 	}
 
@@ -347,6 +390,171 @@ void close_usb_sniffer(libusb_device_handle *handle)
 	res = libusb_release_interface(handle, 0);
 	libusb_close(handle);
 	libusb_exit(NULL);
+}
+
+//-------------------------------------------------------------------------
+// Wireshark extcap (external capture) support
+// https://www.wireshark.org/docs/man-pages/extcap.html
+//-------------------------------------------------------------------------
+#define EXTCAP_VERSION   "1.0.0"
+#define EXTCAP_INTERFACE "cc2531"
+#define EXTCAP_DISPLAY   "TI CC2531 802.15.4 packet sniffer"
+
+//--------------------------------------------
+// Returns the value of "--name=value" or "--name value", or NULL if absent.
+static const char *extcap_value(int argc, char *argv[], const char *name)
+{
+	size_t len = strlen(name);
+	int i;
+
+	for (i = 1; i < argc; i++)
+	{
+		if (strcmp(argv[i], name) == 0)
+			return (i + 1 < argc) ? argv[i + 1] : "";
+		if (strncmp(argv[i], name, len) == 0 && argv[i][len] == '=')
+			return &argv[i][len + 1];
+	}
+	return NULL;
+}
+
+//--------------------------------------------
+// Returns non-zero if "--name" or "--name=value" is present.
+static int extcap_has(int argc, char *argv[], const char *name)
+{
+	size_t len = strlen(name);
+	int i;
+
+	for (i = 1; i < argc; i++)
+	{
+		if (strcmp(argv[i], name) == 0)
+			return 1;
+		if (strncmp(argv[i], name, len) == 0 && argv[i][len] == '=')
+			return 1;
+	}
+	return 0;
+}
+
+//--------------------------------------------
+// Parses a boolean option. A present flag without a value is treated as true.
+static int extcap_bool_value(int argc, char *argv[], const char *name)
+{
+	const char *value = extcap_value(argc, argv, name);
+
+	if (value == NULL)
+		return 0;
+	if (*value == '\0' || value[0] == '-')
+		return 1;
+	if (strcmp(value, "false") == 0 || strcmp(value, "0") == 0)
+		return 0;
+	return 1;
+}
+
+//--------------------------------------------
+// Returns non-zero if the program was invoked by Wireshark as an extcap.
+static int extcap_detected(int argc, char *argv[])
+{
+	int i;
+
+	for (i = 1; i < argc; i++)
+	{
+		if (strncmp(argv[i], "--extcap-", 9) == 0 || strcmp(argv[i], "--capture") == 0)
+			return 1;
+	}
+	return 0;
+}
+
+//--------------------------------------------
+// Captures packets and writes them in PCAP format to the FIFO opened by Wireshark.
+static int extcap_capture(const char *fifo_path, uint8_t channel, uint8_t keep_original_fcs)
+{
+	FILE *file;
+	libusb_device_handle *handle;
+	static unsigned char usb_buf[BUF_SIZE];
+	static unsigned char recv_buf[2 * BUF_SIZE];
+	int recv_cnt = 0;
+
+	if (channel < 11 || channel > 26)
+	{
+		fprintf(stderr, "ERROR: Invalid channel %u (expected 11-26).\n", channel);
+		return 1;
+	}
+
+	file = fopen(fifo_path, "wb");
+	if (file == NULL)
+	{
+		fprintf(stderr, "ERROR: Could not open FIFO %s.\n", fifo_path);
+		return 1;
+	}
+
+	// Write PCAP header
+	fwrite(&pcap_hdr, sizeof(pcap_hdr), 1, file);
+	fflush(file);
+
+	handle = init_usb_sniffer(channel);
+	if (handle == NULL)
+	{
+		fprintf(stderr, "Cannot initialize USB sniffer device\n");
+		fclose(file);
+		return 1;
+	}
+
+	while (!signal_exit)
+	{
+		if (process_usb_data(handle, file, keep_original_fcs, usb_buf, recv_buf, &recv_cnt) < 0)
+			break;
+	}
+
+	close_usb_sniffer(handle);
+	fclose(file);
+
+	return 0;
+}
+
+//--------------------------------------------
+static int extcap_main(int argc, char *argv[])
+{
+	const char *value;
+
+	if (extcap_has(argc, argv, "--extcap-interfaces"))
+	{
+		printf("extcap {version=" EXTCAP_VERSION "}{display=whsniff}\n");
+		printf("interface {value=" EXTCAP_INTERFACE "}{display=" EXTCAP_DISPLAY "}\n");
+		return 0;
+	}
+
+	if (extcap_has(argc, argv, "--extcap-config"))
+	{
+		printf("arg {number=0}{call=--channel}{display=Channel}{type=integer}{range=11,26}{default=11}{required=true}\n");
+		printf("arg {number=1}{call=--keepfcs}{display=Keep original FCS (TI CC24xx RSSI/LQI)}{type=boolean}{default=false}\n");
+		return 0;
+	}
+
+	if (extcap_has(argc, argv, "--extcap-dlts"))
+	{
+		printf("dlt {number=195}{name=" EXTCAP_INTERFACE "}{display=IEEE802_15_4_WITHFCS}\n");
+		return 0;
+	}
+
+	if (extcap_has(argc, argv, "--capture"))
+	{
+		uint8_t channel = 11;
+
+		value = extcap_value(argc, argv, "--channel");
+		if (value && *value)
+			channel = (uint8_t)strtol(value, NULL, 0);
+
+		value = extcap_value(argc, argv, "--fifo");
+		if (value == NULL || *value == '\0')
+		{
+			fprintf(stderr, "ERROR: --fifo is required in capture mode.\n");
+			return 1;
+		}
+
+		return extcap_capture(value, channel, extcap_bool_value(argc, argv, "--keepfcs"));
+	}
+
+	fprintf(stderr, "Usage: %s --extcap-interfaces | --extcap-config | --extcap-dlts | --capture --fifo <path> [--channel N] [--keepfcs]\n", argv[0]);
+	return 1;
 }
 
 //--------------------------------------------
@@ -416,7 +624,6 @@ int main(int argc, char *argv[])
 	uint8_t restart_daily = 0;
 	int option;
 	static unsigned char usb_buf[BUF_SIZE];
-	static int usb_cnt;
 	static unsigned char recv_buf[2 * BUF_SIZE];
 	static int recv_cnt;
 
@@ -428,6 +635,10 @@ int main(int argc, char *argv[])
 	signal(SIGTERM, signal_handler);
 	// pipe closed
 	signal(SIGPIPE, signal_handler);
+
+	// Wireshark extcap mode
+	if (extcap_detected(argc, argv))
+		exit(extcap_main(argc, argv));
 
 	option = 0;
 	while ((option = getopt(argc, argv, "c:kfhd")) != -1)
@@ -473,7 +684,7 @@ int main(int argc, char *argv[])
 	libusb_device_handle *handle = init_usb_sniffer(channel);
 	if(NULL == handle)
 	{
-		printf("Cannot initialize USB sniffer device\n");
+		fprintf(stderr, "Cannot initialize USB sniffer device\n");
 		exit(EXIT_FAILURE);
 	}
 
@@ -483,36 +694,8 @@ int main(int argc, char *argv[])
 		file = restart_pcap_file(dump_to_file ? file /*Open new file*/ : stdout, restart_hourly, restart_daily);
 
 		// Receive and process a piece of data from USB
-		int res = libusb_bulk_transfer(handle, 0x83, (unsigned char *)&usb_buf, BUF_SIZE, &usb_cnt, 10000);
-
-		if (usb_cnt + recv_cnt > 2 * BUF_SIZE)
-		{
-			// overflow error
-			printf("%s\n", "ERROR: Buffer overflow.\n");
+		if (process_usb_data(handle, file, keep_original_fcs, usb_buf, recv_buf, &recv_cnt) < 0)
 			break;
-		}
-		if (res < 0)
-		{
-			if (res == LIBUSB_ERROR_TIMEOUT)
-				continue;
-			// libusb error
-			printf("ERROR: %s.\n", libusb_error_name(res));
-			break;
-		}
-
-		memcpy(&recv_buf[recv_cnt], &usb_buf[0], usb_cnt);
-		recv_cnt += usb_cnt;
-
-		for (;;)
-		{
-			res = packet_handler(&recv_buf[0], recv_cnt, keep_original_fcs, file);
-			if (res < 0)
-				break;
-			recv_cnt -= res;
-			if (recv_cnt == 0)
-				break;
-			memmove(&recv_buf[0], &recv_buf[res], recv_cnt);
-		}
 	}
 
 	close_usb_sniffer(handle);
