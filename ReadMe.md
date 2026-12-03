@@ -104,6 +104,39 @@ $ path/to/whsniff -k -c channel_number > /tmp/pipes/whsniff
 
 
 
+##### How to use (Wireshark extcap interface)
+
+Whsniff can register itself as a Wireshark capture interface using the
+[extcap](https://www.wireshark.org/docs/man-pages/extcap.html) mechanism. The
+TI CC2531 dongle then appears directly in Wireshark's interface list, with a
+channel selector, and capture can be started and stopped from the GUI or with
+`tshark`.
+
+Install the extcap program into Wireshark's personal extcap directory:
+
+```sh
+$ make install-extcap
+```
+
+The default path is `$(HOME)/.local/lib/wireshark/extcap`. Override it if your
+Wireshark uses a different location (see **About > Folders > Personal Extcap
+path**):
+
+```sh
+$ make install-extcap EXTCAPDIR=/path/to/extcap
+```
+
+Restart Wireshark, select **TI CC2531 802.15.4 packet sniffer** from the
+interface list, choose a channel (11 to 26) and start capturing. The
+`Keep original FCS` option corresponds to the `-k` command line flag.
+
+You can verify the registration from a terminal:
+
+```sh
+$ tshark -D
+$ ./whsniff --extcap-interfaces
+```
+
 ##### How to use (Remotely)
 
 * Connect CC2531 USB dongle to remote Linux PC or OpenWrt device, then start whsniff remotely with ssh from the desktop where you have Wireshark installed.
